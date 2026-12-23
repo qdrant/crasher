@@ -25,12 +25,6 @@ impl From<reqwest::Error> for CrasherError {
     }
 }
 
-impl From<serde_json::Error> for CrasherError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::Client(e.into())
-    }
-}
-
 impl From<QdrantError> for CrasherError {
     fn from(err: QdrantError) -> Self {
         // Network error and timeout are detected as transient errors

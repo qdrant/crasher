@@ -1,69 +1,392 @@
 use ahash::AHashSet;
-use core::option::Option;
-use core::option::Option::{None, Some};
 use qdrant_client::Payload;
 use qdrant_client::qdrant::r#match::MatchValue;
 use qdrant_client::qdrant::{
-    BinaryQuantizationBuilder, BinaryQuantizationEncoding, Condition, Distance, Filter,
-    HnswConfigDiffBuilder, Memory, MultiVectorConfig, ProductQuantizationBuilder,
+    BinaryQuantizationBuilder, BinaryQuantizationEncoding, CompressionRatio, Condition, Datatype,
+    Distance, Filter, HnswConfigDiff, HnswConfigDiffBuilder, Memory, Modifier,
+    MultiVectorComparator, MultiVectorConfig, ProductQuantizationBuilder,
     ScalarQuantizationBuilder, SparseIndexConfigBuilder, SparseVectorParams,
     SparseVectorParamsBuilder, TurboQuantBitSize, TurboQuantizationBuilder, VectorParams,
-    VectorParamsBuilder,
+    VectorParamsBuilder, quantization_config,
 };
 use rand::{Rng, RngExt};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-// TODO do not generate vector configuration manually but create all possibility exhaustively
+/// Configuration of a dense or multi-dense named vector.
+struct VectorSpec {
+    name: &'static str,
+    distance: Distance,
+    memory: Memory,
+    datatype: Option<Datatype>,
+    hnsw: Hnsw,
+    quantization: Option<Quantization>,
+}
 
-/// Dense vectors base names
-pub const DENSE_VECTOR_NAME_MMAP: &str = "dense-vector-mmap";
-pub const DENSE_VECTOR_NAME_MEMORY: &str = "dense-vector-memory";
-pub const DENSE_VECTOR_NAME_UINT8: &str = "dense-vector-uint8";
-pub const DENSE_VECTOR_NAME_FLOAT16: &str = "dense-vector-float16";
-pub const DENSE_VECTOR_NAME_TURBO4: &str = "dense-vector-turbo4";
-pub const DENSE_VECTOR_NAME_SQ: &str = "dense-vector-sq";
-pub const DENSE_VECTOR_NAME_PQ: &str = "dense-vector-pq";
-pub const DENSE_VECTOR_NAME_BQ_1B: &str = "dense-vector-bq-1b";
-pub const DENSE_VECTOR_NAME_BQ_1HB: &str = "dense-vector-bq-1Hb";
-pub const DENSE_VECTOR_NAME_BQ_2B: &str = "dense-vector-bq-2b";
-pub const DENSE_VECTOR_NAME_HNSW_INLINE: &str = "dense-vector-hnsw-inline";
-pub const DENSE_VECTOR_NAME_COSINE: &str = "dense-vector-cosine";
-pub const DENSE_VECTOR_NAME_EUCLID: &str = "dense-vector-euclid";
-pub const DENSE_VECTOR_NAME_MANHATTAN: &str = "dense-vector-manhattan";
-pub const DENSE_VECTOR_NAME_MEMORY_SQ: &str = "dense-vector-memory-sq";
-pub const DENSE_VECTOR_NAME_MEMORY_PQ: &str = "dense-vector-memory-pq";
-pub const DENSE_VECTOR_NAME_MEMORY_BQ: &str = "dense-vector-memory-bq";
-pub const DENSE_VECTOR_NAME_MEMORY_UINT8: &str = "dense-vector-memory-uint8";
-pub const DENSE_VECTOR_NAME_MEMORY_FLOAT16: &str = "dense-vector-memory-float16";
-pub const DENSE_VECTOR_NAME_MEMORY_TURBO4: &str = "dense-vector-memory-turbo4";
-pub const DENSE_VECTOR_NAME_MEMORY_BQ_1HB: &str = "dense-vector-memory-bq-1Hb";
-pub const DENSE_VECTOR_NAME_MEMORY_BQ_2B: &str = "dense-vector-memory-bq-2b";
-pub const DENSE_VECTOR_NAME_MEMORY_COSINE: &str = "dense-vector-memory-cosine";
-pub const DENSE_VECTOR_NAME_MEMORY_EUCLID: &str = "dense-vector-memory-euclid";
-pub const DENSE_VECTOR_NAME_MEMORY_MANHATTAN: &str = "dense-vector-memory-manhattan";
-pub const DENSE_VECTOR_NAME_HNSW_ON_DISK: &str = "dense-vector-hnsw-on-disk";
-pub const DENSE_VECTOR_NAME_PQ_X16: &str = "dense-vector-pq-x16";
-pub const DENSE_VECTOR_NAME_SQ_RAM: &str = "dense-vector-sq-ram";
-pub const DENSE_VECTOR_NAME_TQ: &str = "dense-vector-tq";
+enum Hnsw {
+    Cached,
+    OnDisk,
+    /// Requires quantization
+    InlineStorage,
+}
 
-/// Sparse vectors base names
-pub const SPARSE_VECTOR_NAME_INDEX_DISK: &str = "sparse-vector-index-disk";
-pub const SPARSE_VECTOR_NAME_INDEX_MEMORY: &str = "sparse-vector-index-memory";
-pub const SPARSE_VECTOR_NAME_UINT8: &str = "sparse-vector-uint8";
-pub const SPARSE_VECTOR_NAME_FLOAT16: &str = "sparse-vector-float16";
-pub const SPARSE_VECTOR_NAME_IDF: &str = "sparse-vector-IDF";
-pub const SPARSE_VECTOR_NAME_MEMORY_UINT8: &str = "sparse-vector-memory-uint8";
-pub const SPARSE_VECTOR_NAME_MEMORY_FLOAT16: &str = "sparse-vector-memory-float16";
-pub const SPARSE_VECTOR_NAME_MEMORY_IDF: &str = "sparse-vector-memory-IDF";
+enum Quantization {
+    Scalar,
+    /// Pinned in memory, with a quantile
+    ScalarPinned,
+    Product(CompressionRatio),
+    Binary(BinaryQuantizationEncoding),
+    Turbo(TurboQuantBitSize),
+}
 
-/// Multi vectors base names
-pub const MULTI_VECTOR_NAME_MMAP: &str = "multi-dense-vector-mmap";
-pub const MULTI_VECTOR_NAME_MEMORY: &str = "multi-dense-vector-memory";
-pub const MULTI_VECTOR_NAME_UINT8: &str = "multi-dense-vector-uint8";
-pub const MULTI_VECTOR_NAME_FLOAT16: &str = "multi-dense-vector-float16";
-pub const MULTI_VECTOR_NAME_SQ: &str = "multi-dense-vector-sq";
-pub const MULTI_VECTOR_NAME_PQ: &str = "multi-dense-vector-pq";
-pub const MULTI_VECTOR_NAME_BQ: &str = "multi-dense-vector-bq";
+/// Configuration of a sparse named vector.
+struct SparseVectorSpec {
+    name: &'static str,
+    memory: Memory,
+    datatype: Option<Datatype>,
+    modifier: Option<Modifier>,
+}
+
+// TODO do not list vector configurations manually but create all possibilities exhaustively
+
+const DENSE_VECTORS: &[VectorSpec] = &[
+    VectorSpec {
+        name: "dense-vector-mmap",
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory",
+        memory: Memory::Cached,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-uint8",
+        datatype: Some(Datatype::Uint8),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-float16",
+        datatype: Some(Datatype::Float16),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-turbo4",
+        datatype: Some(Datatype::Turbo4),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-sq",
+        quantization: Some(Quantization::Scalar),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-pq",
+        quantization: Some(Quantization::Product(CompressionRatio::X8)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-bq-1b",
+        quantization: Some(Quantization::Binary(BinaryQuantizationEncoding::OneBit)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-bq-1Hb",
+        quantization: Some(Quantization::Binary(
+            BinaryQuantizationEncoding::OneAndHalfBits,
+        )),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-bq-2b",
+        quantization: Some(Quantization::Binary(BinaryQuantizationEncoding::TwoBits)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-hnsw-inline",
+        quantization: Some(Quantization::Binary(BinaryQuantizationEncoding::TwoBits)),
+        hnsw: Hnsw::InlineStorage,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-cosine",
+        distance: Distance::Cosine,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-euclid",
+        distance: Distance::Euclid,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-manhattan",
+        distance: Distance::Manhattan,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-sq",
+        memory: Memory::Cached,
+        quantization: Some(Quantization::Scalar),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-pq",
+        memory: Memory::Cached,
+        quantization: Some(Quantization::Product(CompressionRatio::X8)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-bq",
+        memory: Memory::Cached,
+        quantization: Some(Quantization::Binary(BinaryQuantizationEncoding::OneBit)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-bq-1Hb",
+        memory: Memory::Cached,
+        quantization: Some(Quantization::Binary(
+            BinaryQuantizationEncoding::OneAndHalfBits,
+        )),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-bq-2b",
+        memory: Memory::Cached,
+        quantization: Some(Quantization::Binary(BinaryQuantizationEncoding::TwoBits)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-cosine",
+        memory: Memory::Cached,
+        distance: Distance::Cosine,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-euclid",
+        memory: Memory::Cached,
+        distance: Distance::Euclid,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-manhattan",
+        memory: Memory::Cached,
+        distance: Distance::Manhattan,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-uint8",
+        memory: Memory::Cached,
+        datatype: Some(Datatype::Uint8),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-float16",
+        memory: Memory::Cached,
+        datatype: Some(Datatype::Float16),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-memory-turbo4",
+        memory: Memory::Cached,
+        datatype: Some(Datatype::Turbo4),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-hnsw-on-disk",
+        hnsw: Hnsw::OnDisk,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-pq-x16",
+        quantization: Some(Quantization::Product(CompressionRatio::X16)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-tq",
+        quantization: Some(Quantization::Turbo(TurboQuantBitSize::Bits2)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "dense-vector-sq-ram",
+        quantization: Some(Quantization::ScalarPinned),
+        ..VectorSpec::DEFAULT
+    },
+];
+
+const MULTI_DENSE_VECTORS: &[VectorSpec] = &[
+    VectorSpec {
+        name: "multi-dense-vector-mmap",
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "multi-dense-vector-memory",
+        memory: Memory::Cached,
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "multi-dense-vector-uint8",
+        datatype: Some(Datatype::Uint8),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "multi-dense-vector-float16",
+        datatype: Some(Datatype::Float16),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "multi-dense-vector-sq",
+        quantization: Some(Quantization::Scalar),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "multi-dense-vector-pq",
+        quantization: Some(Quantization::Product(CompressionRatio::X8)),
+        ..VectorSpec::DEFAULT
+    },
+    VectorSpec {
+        name: "multi-dense-vector-bq",
+        quantization: Some(Quantization::Binary(BinaryQuantizationEncoding::TwoBits)),
+        ..VectorSpec::DEFAULT
+    },
+];
+
+const SPARSE_VECTORS: &[SparseVectorSpec] = &[
+    SparseVectorSpec {
+        name: "sparse-vector-index-disk",
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-index-memory",
+        memory: Memory::Pinned,
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-uint8",
+        datatype: Some(Datatype::Uint8),
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-float16",
+        datatype: Some(Datatype::Float16),
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-IDF",
+        datatype: Some(Datatype::Float32),
+        modifier: Some(Modifier::Idf),
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-memory-uint8",
+        memory: Memory::Pinned,
+        datatype: Some(Datatype::Uint8),
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-memory-float16",
+        memory: Memory::Pinned,
+        datatype: Some(Datatype::Float16),
+        ..SparseVectorSpec::DEFAULT
+    },
+    SparseVectorSpec {
+        name: "sparse-vector-memory-IDF",
+        memory: Memory::Pinned,
+        datatype: Some(Datatype::Float32),
+        modifier: Some(Modifier::Idf),
+    },
+];
+
+impl VectorSpec {
+    const DEFAULT: Self = Self {
+        name: "",
+        distance: Distance::Dot,
+        memory: Memory::Cold,
+        datatype: None,
+        hnsw: Hnsw::Cached,
+        quantization: None,
+    };
+
+    fn builder(&self, vec_dim: u32) -> VectorParamsBuilder {
+        let mut builder = VectorParamsBuilder::new(u64::from(vec_dim), self.distance)
+            .hnsw_config(self.hnsw.config())
+            .memory(self.memory);
+        if let Some(datatype) = self.datatype {
+            builder = builder.datatype(datatype);
+        }
+        if let Some(quantization) = &self.quantization {
+            builder = builder.quantization_config(quantization.config());
+        }
+        builder
+    }
+}
+
+impl Hnsw {
+    fn config(&self) -> HnswConfigDiff {
+        let builder = HnswConfigDiffBuilder::default().m(32);
+        match self {
+            Hnsw::Cached => builder.memory(Memory::Cached),
+            Hnsw::OnDisk => builder.memory(Memory::Cold),
+            Hnsw::InlineStorage => builder.memory(Memory::Cached).inline_storage(true),
+        }
+        .build()
+    }
+}
+
+impl Quantization {
+    fn config(&self) -> quantization_config::Quantization {
+        match self {
+            Quantization::Scalar => ScalarQuantizationBuilder::default().into(),
+            Quantization::ScalarPinned => ScalarQuantizationBuilder::default()
+                .quantile(0.95)
+                .memory(Memory::Pinned)
+                .into(),
+            Quantization::Product(ratio) => ProductQuantizationBuilder::new(*ratio as i32).into(),
+            Quantization::Binary(encoding) => BinaryQuantizationBuilder::new(false)
+                .encoding(*encoding)
+                .into(),
+            Quantization::Turbo(bits) => TurboQuantizationBuilder::new()
+                .bits(*bits)
+                .always_ram(false)
+                .into(),
+        }
+    }
+}
+
+impl SparseVectorSpec {
+    const DEFAULT: Self = Self {
+        name: "",
+        memory: Memory::Cold,
+        datatype: None,
+        modifier: None,
+    };
+
+    fn params(&self) -> SparseVectorParams {
+        let mut index = SparseIndexConfigBuilder::default().memory(self.memory);
+        if let Some(datatype) = self.datatype {
+            index = index.datatype(datatype);
+        }
+        let mut builder = SparseVectorParamsBuilder::default().index(index);
+        if let Some(modifier) = self.modifier {
+            builder = builder.modifier(modifier);
+        }
+        builder.build()
+    }
+}
+
+/// Instantiate every spec `duplication_factor` times, as `<name>-<i>` starting from 1.
+fn duplicate<S, P: Clone>(
+    specs: &[S],
+    duplication_factor: u32,
+    name: impl Fn(&S) -> &str,
+    params: impl Fn(&S) -> P,
+) -> BTreeMap<String, P> {
+    let mut vectors = BTreeMap::new();
+    for spec in specs {
+        let (name, params) = (name(spec), params(spec));
+        for i in 1..=duplication_factor {
+            vectors.insert(format!("{name}-{i}"), params.clone());
+        }
+    }
+    vectors
+}
 
 /// Mandatory payload keys (present on every point with deterministic per-id values).
 /// Each one is also indexed, so the index path can be cross-checked against a known oracle.
@@ -93,645 +416,34 @@ pub struct TestNamedVectors {
     multi: BTreeMap<String, VectorParams>,
 }
 
-// TODO unit test names
 impl TestNamedVectors {
     pub fn new(duplication_factor: u32, vec_dim: u32) -> Self {
-        let mut sparse = BTreeMap::new();
-        let mut dense = BTreeMap::new();
-        let mut multi = BTreeMap::new();
-
-        let hnsw_config = HnswConfigDiffBuilder::default()
-            .m(32)
-            .memory(Memory::Cached)
-            .build();
-
-        let hnsw_config_on_disk = HnswConfigDiffBuilder::default()
-            .m(32)
-            .memory(Memory::Cold)
-            .build();
-
-        // warning: requires Quantization
-        let hnsw_config_inline_storage = HnswConfigDiffBuilder::default()
-            .m(32)
-            .memory(Memory::Cached)
-            .inline_storage(true)
-            .build();
-
-        // dense vectors mmap
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MMAP}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vector memory
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors uint8
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_UINT8}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .datatype(2) // UInt8
-                    .build(),
-            );
-        }
-
-        // dense vectors float16
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_FLOAT16}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .datatype(3) // Float16
-                    .build(),
-            );
-        }
-
-        // dense vectors turbo4 (4-bit TurboQuant storage datatype)
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_TURBO4}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .datatype(4) // Turbo4
-                    .build(),
-            );
-        }
-
-        // dense vectors SQ
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_SQ}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ScalarQuantizationBuilder::default())
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors PQ
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_PQ}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ProductQuantizationBuilder::new(1)) // x8
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors BQ 1bit
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_BQ_1B}-{i}");
-
-            let bq_builder =
-                BinaryQuantizationBuilder::new(false).encoding(BinaryQuantizationEncoding::OneBit);
-
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors BQ 1 and half bit
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_BQ_1HB}-{i}");
-
-            let bq_builder = BinaryQuantizationBuilder::new(false)
-                .encoding(BinaryQuantizationEncoding::OneAndHalfBits);
-
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors BQ 2bits
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_BQ_2B}-{i}");
-
-            let bq_builder =
-                BinaryQuantizationBuilder::new(false).encoding(BinaryQuantizationEncoding::TwoBits);
-
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors with HNSW inlined storage
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_HNSW_INLINE}-{i}");
-
-            let bq_builder =
-                BinaryQuantizationBuilder::new(false).encoding(BinaryQuantizationEncoding::TwoBits);
-
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config_inline_storage)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors cosine distance
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_COSINE}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Cosine)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors euclid distance
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_EUCLID}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Euclid)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors manhattan distance
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MANHATTAN}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Manhattan)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + SQ
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_SQ}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ScalarQuantizationBuilder::default())
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + PQ
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_PQ}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ProductQuantizationBuilder::new(1)) // x8
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + BQ
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_BQ}-{i}");
-            let bq_builder =
-                BinaryQuantizationBuilder::new(false).encoding(BinaryQuantizationEncoding::OneBit);
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + BQ 1.5-bit
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_BQ_1HB}-{i}");
-            let bq_builder = BinaryQuantizationBuilder::new(false)
-                .encoding(BinaryQuantizationEncoding::OneAndHalfBits);
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + BQ 2-bit
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_BQ_2B}-{i}");
-            let bq_builder =
-                BinaryQuantizationBuilder::new(false).encoding(BinaryQuantizationEncoding::TwoBits);
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + cosine
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_COSINE}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Cosine)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + euclid
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_EUCLID}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Euclid)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + manhattan
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_MANHATTAN}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Manhattan)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + uint8
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_UINT8}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .datatype(2) // UInt8
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + float16
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_FLOAT16}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .datatype(3) // Float16
-                    .build(),
-            );
-        }
-
-        // dense vectors memory + turbo4 (4-bit TurboQuant storage datatype)
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_MEMORY_TURBO4}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .datatype(4) // Turbo4
-                    .build(),
-            );
-        }
-
-        // dense vectors with on-disk HNSW graph
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_HNSW_ON_DISK}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config_on_disk)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors PQ x16
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_PQ_X16}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ProductQuantizationBuilder::new(2)) // x16
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors TurboQuant (2-bit)
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_TQ}-{i}");
-            let tq = TurboQuantizationBuilder::new()
-                .bits(TurboQuantBitSize::Bits2)
-                .always_ram(false)
-                .build();
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(tq)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // dense vectors SQ with quantile and pinned memory
-        for i in 1..=duplication_factor {
-            let name = format!("{DENSE_VECTOR_NAME_SQ_RAM}-{i}");
-            dense.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(
-                        ScalarQuantizationBuilder::default()
-                            .quantile(0.95)
-                            .memory(Memory::Pinned),
-                    )
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .build(),
-            );
-        }
-
-        // sparse vector index on disk
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_INDEX_DISK}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(SparseIndexConfigBuilder::default().memory(Memory::Cold))
-                    .build(),
-            );
-        }
-
-        // sparse vector index in memory
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_INDEX_MEMORY}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(SparseIndexConfigBuilder::default().memory(Memory::Pinned))
-                    .build(),
-            );
-        }
-
-        // sparse vector uint8
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_UINT8}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(
-                        SparseIndexConfigBuilder::default()
-                            .memory(Memory::Cold)
-                            .datatype(2),
-                    ) // UInt8
-                    .build(),
-            );
-        }
-
-        // sparse vector float16
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_FLOAT16}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(
-                        SparseIndexConfigBuilder::default()
-                            .memory(Memory::Cold)
-                            .datatype(3),
-                    ) // Float16
-                    .build(),
-            );
-        }
-
-        // sparse vector IDF
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_IDF}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(
-                        SparseIndexConfigBuilder::default()
-                            .memory(Memory::Cold)
-                            .datatype(1),
-                    ) // Float32
-                    .modifier(2) // IDF
-                    .build(),
-            );
-        }
-
-        // sparse vector in-memory + uint8
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_MEMORY_UINT8}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(
-                        SparseIndexConfigBuilder::default()
-                            .memory(Memory::Pinned)
-                            .datatype(2),
-                    ) // UInt8
-                    .build(),
-            );
-        }
-
-        // sparse vector in-memory + float16
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_MEMORY_FLOAT16}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(
-                        SparseIndexConfigBuilder::default()
-                            .memory(Memory::Pinned)
-                            .datatype(3),
-                    ) // Float16
-                    .build(),
-            );
-        }
-
-        // sparse vector in-memory + IDF
-        for i in 1..=duplication_factor {
-            let name = format!("{SPARSE_VECTOR_NAME_MEMORY_IDF}-{i}");
-            sparse.insert(
-                name.clone(),
-                SparseVectorParamsBuilder::default()
-                    .index(
-                        SparseIndexConfigBuilder::default()
-                            .memory(Memory::Pinned)
-                            .datatype(1),
-                    ) // Float32
-                    .modifier(2) // IDF
-                    .build(),
-            );
-        }
-
-        let multivector_config = MultiVectorConfig { comparator: 0 };
-        // multi vector mmap
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_MMAP}-{i}");
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
-        // multi vector memory
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_MEMORY}-{i}");
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cached)
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
-        // multi vector uint8
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_UINT8}-{i}");
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .datatype(2) // UInt8
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
-        // multi vector float16
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_FLOAT16}-{i}");
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .datatype(3) // Float16
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
-        // multi vectors SQ
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_SQ}-{i}");
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ScalarQuantizationBuilder::default())
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
-        // multi vectors PQ
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_PQ}-{i}");
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(ProductQuantizationBuilder::new(1)) // x8
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
-        // multi vectors BQ
-        for i in 1..=duplication_factor {
-            let name = format!("{MULTI_VECTOR_NAME_BQ}-{i}");
-            let bq_builder =
-                BinaryQuantizationBuilder::new(false).encoding(BinaryQuantizationEncoding::TwoBits);
-            multi.insert(
-                name,
-                VectorParamsBuilder::new(u64::from(vec_dim), Distance::Dot)
-                    .quantization_config(bq_builder)
-                    .hnsw_config(hnsw_config)
-                    .memory(Memory::Cold)
-                    .multivector_config(multivector_config)
-                    .build(),
-            );
-        }
-
+        let multivector_config = MultiVectorConfig {
+            comparator: MultiVectorComparator::MaxSim.into(),
+        };
         Self {
-            dense,
-            sparse,
-            multi,
+            dense: duplicate(
+                DENSE_VECTORS,
+                duplication_factor,
+                |spec| spec.name,
+                |spec| spec.builder(vec_dim).build(),
+            ),
+            sparse: duplicate(
+                SPARSE_VECTORS,
+                duplication_factor,
+                |spec| spec.name,
+                SparseVectorSpec::params,
+            ),
+            multi: duplicate(
+                MULTI_DENSE_VECTORS,
+                duplication_factor,
+                |spec| spec.name,
+                |spec| {
+                    spec.builder(vec_dim)
+                        .multivector_config(multivector_config)
+                        .build()
+                },
+            ),
         }
     }
 
@@ -883,6 +595,14 @@ pub fn random_dense_vector(rng: &mut impl Rng, name: &str, dim: u32) -> Vec<f32>
     res
 }
 
+/// Between 1 and 4 dense vectors
+pub fn random_multi_dense_vector(rng: &mut impl Rng, name: &str, dim: u32) -> Vec<Vec<f32>> {
+    let vec_count = rng.random_range(1..5);
+    (0..vec_count)
+        .map(|_| random_dense_vector(rng, name, dim))
+        .collect()
+}
+
 pub fn random_sparse_vector(rng: &mut impl Rng, max_size: u32, sparsity: f32) -> Vec<(u32, f32)> {
     let size = rng.random_range(1..=max_size);
     // (index, value)
@@ -901,4 +621,38 @@ pub fn random_sparse_vector(rng: &mut impl Rng, max_size: u32, sparsity: f32) ->
         pairs.push((1, rng.random_range(0.0..10.0) as f32));
     }
     pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_vectors_are_duplicated_without_collision() {
+        let vectors = TestNamedVectors::new(2, 10);
+        assert_eq!(vectors.dense_names().len(), 2 * DENSE_VECTORS.len());
+        assert_eq!(vectors.multi_names().len(), 2 * MULTI_DENSE_VECTORS.len());
+        assert_eq!(vectors.sparse_names().len(), 2 * SPARSE_VECTORS.len());
+
+        let all = vectors.all_expected_names(false);
+        let spec_count = DENSE_VECTORS.len() + MULTI_DENSE_VECTORS.len() + SPARSE_VECTORS.len();
+        assert_eq!(all.len(), 2 * spec_count);
+        assert!(all.contains("dense-vector-mmap-1") && all.contains("dense-vector-mmap-2"));
+    }
+
+    #[test]
+    fn only_sparse_excludes_dense_names() {
+        let vectors = TestNamedVectors::new(1, 10);
+        let names = vectors.all_expected_names(true);
+        assert_eq!(names.len(), SPARSE_VECTORS.len());
+        assert!(names.iter().all(|name| name.starts_with("sparse-")));
+    }
+
+    #[test]
+    fn idf_vectors_use_the_idf_modifier() {
+        for (name, params) in TestNamedVectors::new(1, 10).sparse_params() {
+            let expected = name.contains("IDF").then_some(Modifier::Idf as i32);
+            assert_eq!(params.modifier, expected, "{name}");
+        }
+    }
 }

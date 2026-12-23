@@ -354,71 +354,49 @@ impl Workload {
         context: &str,
         http_port: u32,
     ) -> Result<(), CrasherError> {
-        let mut errors = Vec::new();
-
+        let name = &self.collection_name;
         let expected_names = self.test_named_vectors.all_expected_names(only_sparse);
+        let mut report = Report::default();
+
         // scroll-based traversal: well-formedness + missing / phantom / UUID / duplicate ids
-        match check_points_consistency(
-            &self.collection_name,
+        let storage = check_points_consistency(
+            name,
             client,
             current_count,
             u64::from(self.points_count),
             &expected_names,
             &*self.confirmed_payloads.lock().await,
         )
-        .await
-        {
-            Err(Invariant(e)) => errors.push(format!("*Inconsistent storage*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        .await;
+        report.record("Inconsistent storage", storage)?;
 
         // check mandatory timestamp payload key via null index
-        match check_filter_null_index(&self.collection_name, client, current_count).await {
-            Err(Invariant(e)) => errors.push(format!("*Inconsistent Null Index*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        let null_index = check_filter_null_index(name, client, current_count).await;
+        report.record("Inconsistent Null Index", null_index)?;
 
         // check mandatory bool payload key via match query
-        match check_filter_bool_index(&self.collection_name, client, current_count).await {
-            Err(Invariant(e)) => errors.push(format!("*Inconsistent Bool Index*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        let bool_index = check_filter_bool_index(name, client, current_count).await;
+        report.record("Inconsistent Bool Index", bool_index)?;
 
         // check payload indexes consistency (all indexes agree on the expected distribution)
-        match check_payload_indexes_consistency(&self.collection_name, client).await {
-            Err(Invariant(e)) => errors.push(format!("*Inconsistent Payload Indexes*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        let payload_indexes = check_payload_indexes_consistency(name, client).await;
+        report.record("Inconsistent Payload Indexes", payload_indexes)?;
 
         // count(filter) vs scroll(filter) parity on stable filters
-        match check_count_scroll_parity(&self.collection_name, client).await {
-            Err(Invariant(e)) => errors.push(format!("*Count/scroll filter parity*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        let parity = check_count_scroll_parity(name, client).await;
+        report.record("Count/scroll filter parity", parity)?;
 
         // every mandatory payload key must be set on every point (per-index oracle)
-        match check_mandatory_payload_keys_present(&self.collection_name, client).await {
-            Err(Invariant(e)) => errors.push(format!("*Mandatory payload keys*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        let mandatory_keys = check_mandatory_payload_keys_present(name, client).await;
+        report.record("Mandatory payload keys", mandatory_keys)?;
 
         // check optimizer status is not red
-        match check_optimizer_status(&self.collection_name, client).await {
-            Err(Invariant(e)) => errors.push(format!("*Optimizer status error*\n{e}")),
-            Err(e) => return Err(e),
-            Ok(()) => (),
-        }
+        let optimizer = check_optimizer_status(name, client).await;
+        report.record("Optimizer status error", optimizer)?;
 
-        if errors.is_empty() {
+        let Some(full_report) = report.into_violations() else {
             return Ok(());
-        }
-        let full_report = errors.join("\n---\n");
+        };
         let segments_diag = dump_segments_diagnostic(http_client, &self.collection_name, http_port)
             .await
             .unwrap_or_else(|e| format!("(failed to collect per-segment diagnostic: {e})\n"));
@@ -536,6 +514,33 @@ impl Workload {
     }
 }
 
+/// Collects the invariant violations of several checks, to report them all at once.
+#[derive(Default)]
+struct Report {
+    violations: Vec<String>,
+}
+
+impl Report {
+    /// Record the outcome of a check. Only errors other than violations are returned.
+    fn record(
+        &mut self,
+        title: &str,
+        result: Result<(), CrasherError>,
+    ) -> Result<(), CrasherError> {
+        match result {
+            Err(Invariant(violation)) => {
+                self.violations.push(format!("*{title}*\n{violation}"));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn into_violations(self) -> Option<String> {
+        (!self.violations.is_empty()).then(|| self.violations.join("\n---\n"))
+    }
+}
+
 async fn churn_collection_snapshot(
     client: &Qdrant,
     collection_name: &str,
@@ -568,4 +573,20 @@ async fn cleanup_old_snapshots(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_collects_violations_and_returns_other_errors() {
+        let mut report = Report::default();
+        report.record("ok", Ok(())).unwrap();
+        report.record("a", Err(Invariant("1".into()))).unwrap();
+        report.record("b", Err(Invariant("2".into()))).unwrap();
+        assert!(matches!(report.record("c", Err(Cancelled)), Err(Cancelled)));
+        assert_eq!(report.into_violations().unwrap(), "*a*\n1\n---\n*b*\n2");
+        assert!(Report::default().into_violations().is_none());
+    }
 }

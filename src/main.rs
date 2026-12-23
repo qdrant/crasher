@@ -9,7 +9,7 @@ mod workload;
 
 use crate::args::Args;
 use crate::crasher_error::CrasherError;
-use crate::process::ProcessManager;
+use crate::process::{ChaosConfig, ProcessManager};
 use crate::util::create_rngs;
 use crate::workload::Workload;
 use clap::Parser;
@@ -59,11 +59,17 @@ async fn main() {
                         .unwrap();
 
                     let crash_probability = args.crash_probability;
-                    let sleep_duration_between_crash_sec = args.sleep_duration_between_crash_sec;
+                    let chaos_config = ChaosConfig {
+                        collection_name: COLLECTION_NAME.to_string(),
+                        crash_probability: f64::from(crash_probability),
+                        sleep_between_crashes: Duration::from_secs(u64::from(
+                            args.sleep_duration_between_crash_sec,
+                        )),
+                    };
 
                     log::info!("Waiting for qdrant to be ready...");
                     if let Err(err) = process_manager
-                        .wait_ready(&grpc_client, stopped.clone(), false)
+                        .wait_ready(&grpc_client, stopped.clone(), None)
                         .await
                     {
                         log::error!("Failed to wait for qdrant to be ready: {err:?}");
@@ -78,13 +84,12 @@ async fn main() {
                         crash_probability * 100.0,
                     );
 
-                    let collection_name = COLLECTION_NAME;
                     let crash_lock = Arc::new(tokio::sync::Mutex::new(()));
                     let (rng_seed, mut workload_rng, mut chaos_rng) = create_rngs(args.rng_seed);
 
                     // workload task
                     let workload: Workload = Workload::new(
-                        collection_name,
+                        COLLECTION_NAME,
                         stopped.clone(),
                         crash_lock.clone(),
                         args.duplication_factor,
@@ -111,8 +116,7 @@ async fn main() {
                                 chaos_stopped,
                                 crash_lock,
                                 &grpc_client,
-                                f64::from(crash_probability),
-                                sleep_duration_between_crash_sec,
+                                &chaos_config,
                                 &mut chaos_rng,
                             )
                             .await

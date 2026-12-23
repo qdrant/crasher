@@ -1,12 +1,25 @@
 use anyhow::Context as _;
 use futures::{FutureExt as _, TryStreamExt as _, future::BoxFuture};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
 pub fn create_rngs(requested_seed: Option<u64>) -> (u64, SmallRng, SmallRng) {
     let s = requested_seed.unwrap_or_else(|| rand::rng().random::<u64>());
     (s, SmallRng::seed_from_u64(s), SmallRng::seed_from_u64(s))
+}
+
+/// What a file of the `storage/` directory is used for, derived from its parent directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageCategory {
+    Dense,
+    DenseQuant,
+    MultiDense,
+    MultiDenseQuant,
+    Sparse,
+    Payload,
+    Other,
 }
 
 /// Per-category size breakdown of a Qdrant `storage/` directory.
@@ -32,6 +45,39 @@ pub struct StorageBreakdown {
     pub other: u64,
 }
 
+impl StorageBreakdown {
+    fn add(&mut self, category: StorageCategory, len: u64) {
+        self.total += len;
+        let bucket = match category {
+            StorageCategory::Dense => &mut self.dense,
+            StorageCategory::DenseQuant => &mut self.dense_quant,
+            StorageCategory::MultiDense => &mut self.multi_dense,
+            StorageCategory::MultiDenseQuant => &mut self.multi_dense_quant,
+            StorageCategory::Sparse => &mut self.sparse,
+            StorageCategory::Payload => &mut self.payload,
+            StorageCategory::Other => &mut self.other,
+        };
+        *bucket += len;
+    }
+}
+
+impl fmt::Display for StorageBreakdown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (dense={} dense_q={} multi={} multi_q={} sparse={} payload={} other={})",
+            format_mb(self.total),
+            format_mb(self.dense),
+            format_mb(self.dense_quant),
+            format_mb(self.multi_dense),
+            format_mb(self.multi_dense_quant),
+            format_mb(self.sparse),
+            format_mb(self.payload),
+            format_mb(self.other),
+        )
+    }
+}
+
 /// Storage size report: overall totals plus per-shard breakdown.
 /// Shards are detected by their position in the tree
 /// (`storage/collections/<name>/<shard_id>/...`).
@@ -43,10 +89,10 @@ pub struct StorageReport {
 
 pub async fn storage_report(root: &Path) -> StorageReport {
     let mut report = StorageReport::default();
-    // Stack entries: (dir, inherited category tag, inherited shard id)
-    let mut stack: Vec<(PathBuf, &'static str, Option<String>)> =
-        vec![(root.to_path_buf(), "other", None)];
-    while let Some((dir, inherited_tag, shard)) = stack.pop() {
+    // Stack entries: (dir, inherited category, inherited shard id)
+    let mut stack: Vec<(PathBuf, StorageCategory, Option<String>)> =
+        vec![(root.to_path_buf(), StorageCategory::Other, None)];
+    while let Some((dir, category, shard)) = stack.pop() {
         let Ok(mut entries) = fs::read_dir(&dir).await else {
             continue;
         };
@@ -57,7 +103,7 @@ pub async fn storage_report(root: &Path) -> StorageReport {
                 continue;
             };
             if ft.is_dir() {
-                let next_tag = classify(&name, inherited_tag);
+                let next_category = classify(&name, category);
                 let next_shard = if shard.is_some() {
                     shard.clone()
                 } else if is_shard_dir(&child_path) {
@@ -65,16 +111,16 @@ pub async fn storage_report(root: &Path) -> StorageReport {
                 } else {
                     None
                 };
-                stack.push((child_path, next_tag, next_shard));
+                stack.push((child_path, next_category, next_shard));
             } else if let Ok(md) = entry.metadata().await {
                 let len = md.len();
-                add_bucket(&mut report.total, inherited_tag, len);
+                report.total.add(category, len);
                 if let Some(sid) = &shard {
-                    add_bucket(
-                        report.per_shard.entry(sid.clone()).or_default(),
-                        inherited_tag,
-                        len,
-                    );
+                    report
+                        .per_shard
+                        .entry(sid.clone())
+                        .or_default()
+                        .add(category, len);
                 }
             }
         }
@@ -82,36 +128,32 @@ pub async fn storage_report(root: &Path) -> StorageReport {
     report
 }
 
-fn classify(dir_name: &str, inherited: &'static str) -> &'static str {
+fn classify(dir_name: &str, inherited: StorageCategory) -> StorageCategory {
     // Once we're inside a categorized subtree, stay in it.
-    if inherited != "other" {
+    if inherited != StorageCategory::Other {
         return inherited;
     }
-    if let Some(rest) = dir_name.strip_prefix("vector_storage-") {
-        // Detect quantized variants by their name tokens. The crasher config
-        // uses `-bq-`, `-pq-`, `-sq-`, `-tq-` as the quantization tag, and
-        // `-hnsw-inline-` which applies BQ under the hood.
-        let quant = rest.contains("-bq-")
-            || rest.contains("-pq-")
-            || rest.contains("-sq-")
-            || rest.contains("-tq-")
-            || rest.contains("-hnsw-inline-");
-        if rest.starts_with("multi-dense-") {
-            return if quant {
-                "multi_dense_quant"
-            } else {
-                "multi_dense"
-            };
-        }
-        if rest.starts_with("sparse-") {
-            return "sparse";
-        }
-        return if quant { "dense_quant" } else { "dense" };
-    }
     if dir_name == "payload_index" || dir_name == "payload_storage" {
-        return "payload";
+        return StorageCategory::Payload;
     }
-    "other"
+    let Some(vector_name) = dir_name.strip_prefix("vector_storage-") else {
+        return StorageCategory::Other;
+    };
+    if vector_name.starts_with("sparse-") {
+        return StorageCategory::Sparse;
+    }
+    // Detect quantized variants by their name tokens. The crasher config
+    // uses `-bq-`, `-pq-`, `-sq-`, `-tq-` as the quantization tag, and
+    // `-hnsw-inline-` which applies BQ under the hood.
+    let quantized = ["-bq-", "-pq-", "-sq-", "-tq-", "-hnsw-inline-"]
+        .iter()
+        .any(|tag| vector_name.contains(tag));
+    match (vector_name.starts_with("multi-dense-"), quantized) {
+        (true, true) => StorageCategory::MultiDenseQuant,
+        (true, false) => StorageCategory::MultiDense,
+        (false, true) => StorageCategory::DenseQuant,
+        (false, false) => StorageCategory::Dense,
+    }
 }
 
 /// A directory is a shard dir if its grandparent is named `collections`,
@@ -122,19 +164,6 @@ fn is_shard_dir(path: &Path) -> bool {
         .and_then(|pp| pp.file_name())
         .map(|n| n == "collections")
         .unwrap_or(false)
-}
-
-fn add_bucket(bd: &mut StorageBreakdown, tag: &str, len: u64) {
-    bd.total += len;
-    match tag {
-        "dense" => bd.dense += len,
-        "dense_quant" => bd.dense_quant += len,
-        "multi_dense" => bd.multi_dense += len,
-        "multi_dense_quant" => bd.multi_dense_quant += len,
-        "sparse" => bd.sparse += len,
-        "payload" => bd.payload += len,
-        _ => bd.other += len,
-    }
 }
 
 /// Free bytes on the filesystem hosting `path`, via `statvfs`.
@@ -260,4 +289,30 @@ fn copy_file_sparse(src: &Path, dst: &Path) -> std::io::Result<()> {
     writer.set_permissions(meta.permissions())?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_directories_are_classified() {
+        use StorageCategory::{
+            Dense, DenseQuant, MultiDense, MultiDenseQuant, Other, Payload, Sparse,
+        };
+        for (dir_name, expected) in [
+            ("vector_storage-dense-vector-mmap-1", Dense),
+            ("vector_storage-dense-vector-bq-1Hb-1", DenseQuant),
+            ("vector_storage-dense-vector-hnsw-inline-1", DenseQuant),
+            ("vector_storage-multi-dense-vector-uint8-1", MultiDense),
+            ("vector_storage-multi-dense-vector-pq-1", MultiDenseQuant),
+            ("vector_storage-sparse-vector-IDF-1", Sparse),
+            ("payload_index", Payload),
+            ("payload_storage", Payload),
+            ("wal", Other),
+        ] {
+            assert_eq!(classify(dir_name, Other), expected, "{dir_name}");
+        }
+        assert_eq!(classify("wal", Sparse), Sparse);
+    }
 }

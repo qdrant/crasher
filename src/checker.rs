@@ -1,22 +1,20 @@
-use crate::client::{get_collection_info, get_exact_points_count, scroll_all_points};
+use crate::client::{
+    INDEXED_FIELDS, MANDATORY_INDEXED_FIELDS, count_points, get_collection_info,
+    get_exact_points_count, scroll_all_points,
+};
 use crate::crasher_error::CrasherError::Invariant;
 use ahash::{AHashMap, AHashSet};
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::value::Kind;
 use qdrant_client::qdrant::vectors_output::VectorsOptions;
 use qdrant_client::qdrant::{
-    Condition, CountPointsBuilder, Filter, QueryBatchResponse, ScrollPointsBuilder, Value,
-    VectorOutput, vector_output,
+    Condition, Filter, QueryBatchResponse, ScrollPointsBuilder, Value, VectorOutput, vector_output,
 };
 use qdrant_client::{Payload, Qdrant};
 
 use crate::crasher_error::CrasherError;
 use crate::generators::{
-    BOOL_PAYLOAD_KEY, DATETIME_PAYLOAD_KEY, FLOAT_PAYLOAD_KEY, GEO_PAYLOAD_KEY,
-    INTEGER_PAYLOAD_KEY, KEYWORD_PAYLOAD_KEY, MANDATORY_PAYLOAD_BOOL_KEY,
-    MANDATORY_PAYLOAD_FLOAT_KEY, MANDATORY_PAYLOAD_GEO_KEY, MANDATORY_PAYLOAD_INTEGER_KEY,
-    MANDATORY_PAYLOAD_KEYWORD_KEY, MANDATORY_PAYLOAD_TEXT_KEY, MANDATORY_PAYLOAD_TIMESTAMP_KEY,
-    MANDATORY_PAYLOAD_UUID_KEY, TEXT_PAYLOAD_KEY, UUID_PAYLOAD_KEY, add_mandatory_payload,
+    MANDATORY_PAYLOAD_BOOL_KEY, MANDATORY_PAYLOAD_TIMESTAMP_KEY, add_mandatory_payload,
 };
 use std::collections::HashMap;
 
@@ -283,17 +281,6 @@ pub async fn check_filter_bool_index(
     }
 }
 
-const INDEXED_PAYLOAD_KEYS: &[&str] = &[
-    KEYWORD_PAYLOAD_KEY,
-    INTEGER_PAYLOAD_KEY,
-    FLOAT_PAYLOAD_KEY,
-    GEO_PAYLOAD_KEY,
-    TEXT_PAYLOAD_KEY,
-    BOOL_PAYLOAD_KEY,
-    DATETIME_PAYLOAD_KEY,
-    UUID_PAYLOAD_KEY,
-];
-
 /// Check the indexed crasher payload fields for internal consistency. The workload sets all of
 /// them together on the same points (see `set payload` in the workload), so the assertions are
 /// crash-safe regardless of how many points have been set — they hold whether zero, some, or all
@@ -325,30 +312,12 @@ pub async fn check_payload_indexes_consistency(
     let total_count = get_exact_points_count(client, collection_name).await? as u64;
 
     let mut index_totals: Vec<(&str, u64, u64)> = Vec::new();
-    for &field_name in INDEXED_PAYLOAD_KEYS {
-        let non_empty_count = client
-            .count(
-                CountPointsBuilder::new(collection_name)
-                    .filter(Filter::must_not([Condition::is_empty(field_name)]))
-                    .exact(true),
-            )
-            .await?
-            .result
-            .unwrap()
-            .count;
-
-        let empty_count = client
-            .count(
-                CountPointsBuilder::new(collection_name)
-                    .filter(Filter::must([Condition::is_empty(field_name)]))
-                    .exact(true),
-            )
-            .await?
-            .result
-            .unwrap()
-            .count;
-
-        index_totals.push((field_name, non_empty_count, empty_count));
+    for field in INDEXED_FIELDS {
+        let is_empty = || [Condition::is_empty(field.key)];
+        let non_empty_count =
+            count_points(client, collection_name, Filter::must_not(is_empty())).await?;
+        let empty_count = count_points(client, collection_name, Filter::must(is_empty())).await?;
+        index_totals.push((field.key, non_empty_count, empty_count));
     }
 
     let mut errors: Vec<String> = Vec::new();
@@ -376,22 +345,6 @@ pub async fn check_payload_indexes_consistency(
     }
 }
 
-/// Mandatory indexed payload keys that the workload always sets via `add_mandatory_payload`.
-/// Each one has a corresponding field index, so a divergence between "everyone has this key"
-/// (the workload guarantee) and `count(is_empty(key))` (what the index reports) is a bug.
-///
-/// `MANDATORY_PAYLOAD_BOOL_KEY` and `MANDATORY_PAYLOAD_TIMESTAMP_KEY` already have dedicated
-/// checks (`check_filter_bool_index`, `check_filter_null_index`) that go further than just
-/// "non-empty"; they're not duplicated here.
-const MANDATORY_INDEXED_PAYLOAD_KEYS: &[&str] = &[
-    MANDATORY_PAYLOAD_KEYWORD_KEY,
-    MANDATORY_PAYLOAD_INTEGER_KEY,
-    MANDATORY_PAYLOAD_FLOAT_KEY,
-    MANDATORY_PAYLOAD_GEO_KEY,
-    MANDATORY_PAYLOAD_TEXT_KEY,
-    MANDATORY_PAYLOAD_UUID_KEY,
-];
-
 /// For each mandatory indexed payload key, assert `count(is_empty(key)) == 0`.
 ///
 /// The workload writes a deterministic value for every mandatory key on every point, so any
@@ -405,17 +358,10 @@ pub async fn check_mandatory_payload_keys_present(
 ) -> Result<(), CrasherError> {
     let mut errors: Vec<String> = Vec::new();
 
-    for &key in MANDATORY_INDEXED_PAYLOAD_KEYS {
-        let empty_count = client
-            .count(
-                CountPointsBuilder::new(collection_name)
-                    .filter(Filter::must([Condition::is_empty(key)]))
-                    .exact(true),
-            )
-            .await?
-            .result
-            .unwrap()
-            .count;
+    for field in MANDATORY_INDEXED_FIELDS {
+        let key = field.key;
+        let filter = Filter::must([Condition::is_empty(key)]);
+        let empty_count = count_points(client, collection_name, filter).await?;
 
         if empty_count != 0 {
             errors.push(format!(
@@ -463,16 +409,7 @@ pub async fn check_count_scroll_parity(
 
     let mut errors: Vec<String> = Vec::new();
     for (name, filter) in cases {
-        let count = client
-            .count(
-                CountPointsBuilder::new(collection_name)
-                    .filter(filter.clone())
-                    .exact(true),
-            )
-            .await?
-            .result
-            .unwrap()
-            .count;
+        let count = count_points(client, collection_name, filter.clone()).await?;
 
         let mut scroll_count: u64 = 0;
         scroll_all_points(
@@ -651,6 +588,7 @@ pub fn check_search_result(results: &QueryBatchResponse) -> Result<(), CrasherEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generators::KEYWORD_PAYLOAD_KEY;
     use qdrant_client::qdrant::{DenseVector, MultiDenseVector, SparseVector};
 
     fn mandatory(point_id: u64) -> Payload {
