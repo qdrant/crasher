@@ -8,7 +8,7 @@ mod util;
 mod workload;
 
 use crate::args::Args;
-use crate::client::wait_server_ready;
+use crate::crasher_error::CrasherError;
 use crate::process::ProcessManager;
 use crate::util::create_rngs;
 use crate::workload::Workload;
@@ -62,7 +62,9 @@ async fn main() {
                     let sleep_duration_between_crash_sec = args.sleep_duration_between_crash_sec;
 
                     log::info!("Waiting for qdrant to be ready...");
-                    if let Err(err) = wait_server_ready(&grpc_client, stopped.clone(), false).await
+                    if let Err(err) = process_manager
+                        .wait_ready(&grpc_client, stopped.clone(), false)
+                        .await
                     {
                         log::error!("Failed to wait for qdrant to be ready: {err:?}");
                         // std::process::exit() bypasses Drop, so kill_on_drop never fires.
@@ -92,7 +94,7 @@ async fn main() {
                     );
                     let args = Arc::new(args);
                     let client_worker = grpc_client.clone();
-                    let workload_task = tokio::spawn(async move {
+                    let mut workload_task = tokio::spawn(async move {
                         workload
                             .work(&client_worker, &http_client, args, &mut workload_rng)
                             .await;
@@ -102,22 +104,58 @@ async fn main() {
                     sleep(Duration::from_secs(10)).await;
 
                     // process manager task
-                    let process_manager_task = tokio::spawn(async move {
+                    let chaos_stopped = stopped.clone();
+                    let mut process_manager_task = tokio::spawn(async move {
                         process_manager
                             .chaos(
-                                stopped,
+                                chaos_stopped,
                                 crash_lock,
                                 &grpc_client,
                                 f64::from(crash_probability),
                                 sleep_duration_between_crash_sec,
                                 &mut chaos_rng,
                             )
-                            .await;
+                            .await
                     });
 
-                    // wait for tasks to finish
-                    process_manager_task.await.unwrap();
-                    workload_task.await.unwrap();
+                    // Wait for both tasks, whichever finishes first: neither is useful alone.
+                    let (chaos_result, workload_result) = tokio::select! {
+                        chaos_result = &mut process_manager_task => {
+                            stopped.store(true, Ordering::Relaxed);
+                            // no point in waiting for the workload if qdrant is gone
+                            if !matches!(chaos_result, Ok(Ok(()) | Err(CrasherError::Cancelled))) {
+                                workload_task.abort();
+                            }
+                            (chaos_result, workload_task.await)
+                        }
+                        workload_result = &mut workload_task => {
+                            stopped.store(true, Ordering::Relaxed);
+                            (process_manager_task.await, workload_result)
+                        }
+                    };
+
+                    // The process manager is dropped along with its task, which kills qdrant.
+                    let mut failed = false;
+                    match chaos_result {
+                        Ok(Ok(()) | Err(CrasherError::Cancelled)) => {}
+                        Ok(Err(err)) => {
+                            log::error!("Chaos task failed! (rng_seed:{rng_seed})\n{err}");
+                            failed = true;
+                        }
+                        Err(err) => {
+                            log::error!("Chaos task panicked! (rng_seed:{rng_seed})\n{err}");
+                            failed = true;
+                        }
+                    }
+                    if let Err(err) = workload_result
+                        && err.is_panic()
+                    {
+                        log::error!("Workload task panicked! (rng_seed:{rng_seed})\n{err}");
+                        failed = true;
+                    }
+                    if failed {
+                        exit(1);
+                    }
                 }
                 None => {
                     log::error!("Failed to get child id");

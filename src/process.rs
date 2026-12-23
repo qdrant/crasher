@@ -1,12 +1,13 @@
 use crate::args::Args;
 use crate::client::wait_server_ready;
+use crate::crasher_error::CrasherError;
 use crate::util;
 use anyhow::Context as _;
 use qdrant_client::Qdrant;
 use rand::{Rng, RngExt};
 use std::io;
 use std::path::PathBuf;
-use std::process::exit;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -150,6 +151,45 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Wait for Qdrant to be ready, failing right away if the process exits in the meantime.
+    pub async fn wait_ready(
+        &mut self,
+        client: &Qdrant,
+        stopped: Arc<AtomicBool>,
+        wait_for_replicas: bool,
+    ) -> Result<(), CrasherError> {
+        tokio::select! {
+            ready = wait_server_ready(client, stopped.clone(), wait_for_replicas) => ready.map(|_| ()),
+            status = self.child_process.wait() => {
+                Err(unexpected_exit(&stopped, status.context("failed to wait for qdrant")?))
+            }
+        }
+    }
+
+    /// Fail if Qdrant exited without being killed by the crasher (panic, segfault, OOM kill, ...).
+    ///
+    /// Must be called before every deliberate kill, as restarting would hide the unexpected exit.
+    async fn check_still_running(&mut self, stopped: &AtomicBool) -> Result<(), CrasherError> {
+        let status = self
+            .child_process
+            .try_wait()
+            .context("failed to query qdrant process status")?;
+        let Some(status) = status else {
+            return Ok(());
+        };
+        let error = unexpected_exit(stopped, status);
+        if matches!(error, CrasherError::Invariant(_)) {
+            // The existing backup predates this process, replace it with the state at time of death
+            if let Err(err) = self.backup_storage_dir().await {
+                log::error!("Failed to backup storage after unexpected exit: {err:?}");
+            }
+        }
+        Err(error)
+    }
+
+    /// Randomly kill and restart Qdrant until stopped.
+    ///
+    /// Returns an error if Qdrant exits on its own or does not recover from a restart.
     pub async fn chaos(
         &mut self,
         stopped: Arc<AtomicBool>,
@@ -158,11 +198,12 @@ impl ProcessManager {
         crash_probability: f64,
         sleep_duration_between_crash_sec: u32,
         rng: &mut impl Rng,
-    ) {
+    ) -> Result<(), CrasherError> {
         loop {
             if stopped.load(Ordering::Relaxed) {
-                break;
+                return Ok(());
             }
+            self.check_still_running(&stopped).await?;
             if rng.random_bool(crash_probability) {
                 let Ok(_crash_lock_guard) = crash_lock.try_lock() else {
                     // give up draw if crashing is not allowed
@@ -204,6 +245,8 @@ impl ProcessManager {
                         util::format_mb(sbd.other),
                     );
                 }
+                // Collecting the storage report takes a while, check again right before the kill
+                self.check_still_running(&stopped).await?;
                 self.kill_process().await;
 
                 self.backup_storage_dir().await.unwrap();
@@ -218,13 +261,12 @@ impl ProcessManager {
                 )
                 .unwrap();
 
-                if let Err(err) = wait_server_ready(client, stopped.clone(), true).await {
-                    log::error!("Failed to wait for qdrant to be ready: {err:?}");
-                    // std::process::exit() bypasses Drop, so kill_on_drop never fires.
+                if let Err(err) = self.wait_ready(client, stopped.clone(), true).await {
+                    // The caller exits the crasher on error, and std::process::exit() bypasses Drop.
                     // Kill the qdrant child explicitly, otherwise it is orphaned and keeps
                     // holding the inherited stdout/stderr pipe open (hangs the CI runner).
                     let _ = self.child_process.kill().await;
-                    exit(1);
+                    return Err(err);
                 }
 
                 log::info!("Qdrant is ready!");
@@ -235,5 +277,92 @@ impl ProcessManager {
             )))
             .await;
         }
+    }
+}
+
+/// Classify the exit of a Qdrant process that the crasher did not kill.
+///
+/// Ctrl-C reaches the whole foreground process group, so Qdrant exiting while the crasher is
+/// stopping is expected.
+fn unexpected_exit(stopped: &AtomicBool, status: ExitStatus) -> CrasherError {
+    if stopped.load(Ordering::Relaxed) {
+        CrasherError::Cancelled
+    } else {
+        CrasherError::Invariant(format!("Qdrant exited on its own ({status})"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{SeedableRng, rngs::SmallRng};
+
+    /// Manager for a shell command standing in for Qdrant.
+    fn manager(script: &str) -> ProcessManager {
+        let child_process = Command::new("sh")
+            .args(["-c", script])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        ProcessManager {
+            working_dir: String::new(),
+            binary_path: String::new(),
+            backup_dir: None,
+            child_process,
+            kill_on_drop: true,
+            cpu_quota: None,
+            async_io: false,
+            serverless_compatible: false,
+        }
+    }
+
+    /// Client for a port nothing listens on.
+    fn unreachable_client() -> Qdrant {
+        Qdrant::from_url("http://127.0.0.1:1")
+            .skip_compatibility_check()
+            .build()
+            .unwrap()
+    }
+
+    async fn run_chaos(manager: &mut ProcessManager, stopped: bool) -> Result<(), CrasherError> {
+        manager
+            .chaos(
+                Arc::new(AtomicBool::new(stopped)),
+                Arc::default(),
+                &unreachable_client(),
+                0.0,
+                0,
+                &mut SmallRng::seed_from_u64(0),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn chaos_reports_unexpected_exit() {
+        let mut manager = manager("kill -SEGV $$");
+        let Err(CrasherError::Invariant(msg)) = run_chaos(&mut manager, false).await else {
+            panic!("unexpected exit not reported");
+        };
+        assert!(msg.contains("signal: 11"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn chaos_ignores_exit_when_stopped() {
+        let mut manager = manager("exit 0");
+        manager.child_process.wait().await.unwrap();
+        assert!(run_chaos(&mut manager, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn wait_ready_fails_fast_when_process_exits() {
+        let mut manager = manager("exit 3");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let result = manager
+            .wait_ready(&unreachable_client(), stopped, false)
+            .await;
+        let Err(CrasherError::Invariant(msg)) = result else {
+            panic!("unexpected exit not reported");
+        };
+        assert!(msg.contains("exit status: 3"), "{msg}");
     }
 }

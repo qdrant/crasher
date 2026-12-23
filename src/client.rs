@@ -12,7 +12,6 @@ use crate::generators::{
     random_sparse_vector,
 };
 
-use qdrant_client::Qdrant;
 use qdrant_client::qdrant::payload_index_params::IndexParams;
 use qdrant_client::qdrant::point_id::PointIdOptions;
 use qdrant_client::qdrant::vectors_config::Config::ParamsMap;
@@ -29,6 +28,7 @@ use qdrant_client::qdrant::{
     VectorParamsMap, Vectors, VectorsConfig, WriteOrdering,
 };
 use qdrant_client::qdrant::{Filter, SnapshotDescription};
+use qdrant_client::{Payload, Qdrant};
 use rand::{Rng, RngExt};
 use serde_json::Value;
 use serde_json::json;
@@ -672,12 +672,9 @@ pub async fn set_payload(
     client: &Qdrant,
     collection_name: &str,
     point_id: u64,
-    payload_count: u32,
+    payload: Payload,
     write_ordering: Option<WriteOrdering>,
-    rng: &mut impl Rng,
 ) -> Result<(), CrasherError> {
-    let payload = random_payload(rng, Some(payload_count));
-
     let points_id_selector = vec![PointId {
         point_id_options: Some(PointIdOptions::Num(point_id)),
     }];

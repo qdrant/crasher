@@ -782,6 +782,9 @@ pub fn random_sentence(rng: &mut impl Rng, num_variants: u32) -> String {
     words.join(" ")
 }
 
+/// 2026-01-01T00:00:00Z
+const MANDATORY_TIMESTAMP_BASE_SECS: i64 = 1_767_225_600;
+
 /// Set every mandatory payload key on `payload`, with values that are deterministic in
 /// `point_id` so that any indexed-field check can use the value as a per-id oracle.
 ///
@@ -789,10 +792,13 @@ pub fn random_sentence(rng: &mut impl Rng, num_variants: u32) -> String {
 /// duplicates there don't matter for the existence check, and exact-match queries on geo
 /// aren't part of the oracle. Float values are id*0.5, exactly representable as f32/f64.
 /// UUID is built from `point_id.to_le_bytes()` padded to 16 bytes; unique per id.
+/// Timestamps are one second apart per id, starting from a fixed date.
 pub fn add_mandatory_payload(payload: &mut Payload, point_id: u64) {
+    let timestamp = chrono::DateTime::UNIX_EPOCH
+        + chrono::Duration::seconds(MANDATORY_TIMESTAMP_BASE_SECS + point_id as i64);
     payload.insert(
         MANDATORY_PAYLOAD_TIMESTAMP_KEY,
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     );
     payload.insert(MANDATORY_PAYLOAD_BOOL_KEY, true);
     payload.insert(MANDATORY_PAYLOAD_KEYWORD_KEY, format!("kw_{point_id}"));

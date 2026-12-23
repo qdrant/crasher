@@ -1,6 +1,7 @@
+use ahash::AHashMap;
 use anyhow::Result;
-use qdrant_client::Qdrant;
 use qdrant_client::qdrant::WriteOrdering;
+use qdrant_client::{Payload, Qdrant};
 use rand::Rng;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -23,7 +24,7 @@ use crate::client::{
 };
 use crate::crasher_error::CrasherError;
 use crate::crasher_error::CrasherError::{Cancelled, Client, Invariant};
-use crate::generators::TestNamedVectors;
+use crate::generators::{TestNamedVectors, random_payload};
 
 /// Throwaway named vector name used to exercise the dynamic vector-schema mutation
 /// code path. The name is fixed (not unique per run) so any leftover from a crashed
@@ -45,6 +46,8 @@ pub struct Workload {
     // Largest point id written and confirmed by Qdrant
     // Confirmation means, that API responded with `Completed` status for upsert request
     max_confirmed_point_id: Arc<AtomicI64>,
+    // Payloads confirmed by Qdrant during the set payload phase, by point id
+    confirmed_payloads: tokio::sync::Mutex<AHashMap<u64, Payload>>,
 }
 
 impl Workload {
@@ -74,11 +77,14 @@ impl Workload {
             crash_lock,
             rng_seed,
             max_confirmed_point_id: Arc::new(AtomicI64::new(-1)),
+            confirmed_payloads: tokio::sync::Mutex::default(),
         }
     }
 
-    fn reset_max_confirmed_point_id(&self) {
+    /// Forget all confirmed writes, to be called when the points are deleted
+    async fn reset_confirmed_state(&self) {
         self.max_confirmed_point_id.store(-1, Ordering::Relaxed);
+        self.confirmed_payloads.lock().await.clear();
     }
 
     fn get_max_confirmed_point_id(&self) -> Option<u64> {
@@ -184,7 +190,7 @@ impl Workload {
             // Always delete all points before checking snapshots
             log::info!("Run: delete all existing points");
             delete_points(client, &self.collection_name).await?;
-            self.reset_max_confirmed_point_id();
+            self.reset_confirmed_state().await;
 
             // Validate existing collection snapshots
             self.validate_snapshots(client, http_client, &args).await?;
@@ -194,7 +200,7 @@ impl Workload {
         }
 
         log::info!("Creating workload collection");
-        self.reset_max_confirmed_point_id();
+        self.reset_confirmed_state().await;
         create_collection(
             client,
             &self.collection_name,
@@ -269,15 +275,20 @@ impl Workload {
                 // skip half of the points
                 continue;
             }
+            let point_id = u64::from(point_id);
+            let payload = random_payload(rng, Some(self.payload_count));
             set_payload(
                 client,
                 &self.collection_name,
-                u64::from(point_id),
-                self.payload_count,
+                point_id,
+                payload.clone(),
                 self.write_ordering,
-                rng,
             )
             .await?;
+            self.confirmed_payloads
+                .lock()
+                .await
+                .insert(point_id, payload);
         }
 
         // Set-payload should not remove any points, so count should remain the same
@@ -332,7 +343,8 @@ impl Workload {
     /// Validate data consistency from the client side
     /// - all point ids exist
     /// - all named vectors exist
-    /// - all mandatory payload keys exist
+    /// - all mandatory payload keys exist with the expected values
+    /// - all confirmed set payload operations are still applied
     async fn check_data_consistency(
         &self,
         client: &Qdrant,
@@ -352,6 +364,7 @@ impl Workload {
             current_count,
             u64::from(self.points_count),
             &expected_names,
+            &*self.confirmed_payloads.lock().await,
         )
         .await
         {
@@ -515,7 +528,7 @@ impl Workload {
             // cleanup
             delete_collection_snapshot(client, &self.collection_name, snapshot_name).await?;
             delete_points(client, &self.collection_name).await?;
-            self.reset_max_confirmed_point_id();
+            self.reset_confirmed_state().await;
         }
         log::info!("All snapshots validated and deleted!");
 

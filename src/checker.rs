@@ -1,13 +1,14 @@
 use crate::client::{get_collection_info, get_exact_points_count, scroll_all_points};
 use crate::crasher_error::CrasherError::Invariant;
 use ahash::{AHashMap, AHashSet};
-use qdrant_client::Qdrant;
 use qdrant_client::qdrant::point_id::PointIdOptions;
+use qdrant_client::qdrant::value::Kind;
 use qdrant_client::qdrant::vectors_output::VectorsOptions;
 use qdrant_client::qdrant::{
-    Condition, CountPointsBuilder, Filter, QueryBatchResponse, ScrollPointsBuilder, VectorOutput,
-    vector_output,
+    Condition, CountPointsBuilder, Filter, QueryBatchResponse, ScrollPointsBuilder, Value,
+    VectorOutput, vector_output,
 };
+use qdrant_client::{Payload, Qdrant};
 
 use crate::crasher_error::CrasherError;
 use crate::generators::{
@@ -15,14 +16,16 @@ use crate::generators::{
     INTEGER_PAYLOAD_KEY, KEYWORD_PAYLOAD_KEY, MANDATORY_PAYLOAD_BOOL_KEY,
     MANDATORY_PAYLOAD_FLOAT_KEY, MANDATORY_PAYLOAD_GEO_KEY, MANDATORY_PAYLOAD_INTEGER_KEY,
     MANDATORY_PAYLOAD_KEYWORD_KEY, MANDATORY_PAYLOAD_TEXT_KEY, MANDATORY_PAYLOAD_TIMESTAMP_KEY,
-    MANDATORY_PAYLOAD_UUID_KEY, TEXT_PAYLOAD_KEY, UUID_PAYLOAD_KEY,
+    MANDATORY_PAYLOAD_UUID_KEY, TEXT_PAYLOAD_KEY, UUID_PAYLOAD_KEY, add_mandatory_payload,
 };
+use std::collections::HashMap;
 
 /// Scroll-based consistency check over the whole collection.
 ///
 /// Iterates every stored point and asserts:
-/// - well-formedness of each point (vectors present, expected named vectors, no zeroed vectors,
-///   mandatory payload keys);
+/// - well-formedness of each point (vectors present, expected named vectors, no zeroed vectors);
+/// - every mandatory payload key holds the value derived from the point id;
+/// - every payload in `confirmed_payloads` is still set on its point;
 /// - every id in `[0, expected_present_count)` is present in storage (missing-id check);
 /// - no numeric id is `>= max_id_exclusive` (phantom-id check);
 /// - no UUID-typed id is returned (the workload only inserts numeric ids);
@@ -34,6 +37,7 @@ pub async fn check_points_consistency(
     expected_present_count: usize,
     max_id_exclusive: u64,
     expected_vector_names: &AHashSet<String>,
+    confirmed_payloads: &AHashMap<u64, Payload>,
 ) -> Result<(), CrasherError> {
     let mut seen: AHashMap<u64, u32> = AHashMap::default();
     let mut uuid_ids: Vec<String> = Vec::new();
@@ -94,16 +98,13 @@ pub async fn check_points_consistency(
                 "Vector {point_id:?} should be present in the response"
             ));
         }
-        // mandatory payload keys
-        if !point.payload.contains_key(MANDATORY_PAYLOAD_BOOL_KEY) {
-            malformed_points_errors.push(format!(
-                "Vector {point_id:?} is missing payload_key:{MANDATORY_PAYLOAD_BOOL_KEY} in storage"
-            ));
-        }
-        if !point.payload.contains_key(MANDATORY_PAYLOAD_TIMESTAMP_KEY) {
-            malformed_points_errors.push(format!(
-                "Vector {point_id:?} is missing payload_key:{MANDATORY_PAYLOAD_TIMESTAMP_KEY} in storage"
-            ));
+        // payload values, only numeric ids are ever inserted
+        if let Some(PointIdOptions::Num(id)) = point_id.point_id_options {
+            let mut expected = confirmed_payloads.get(&id).cloned().unwrap_or_default();
+            add_mandatory_payload(&mut expected, id);
+            for mismatch in payload_mismatches(&point.payload, expected) {
+                malformed_points_errors.push(format!("Point {id} has invalid payload {mismatch}"));
+            }
         }
     })
     .await?;
@@ -166,6 +167,43 @@ pub async fn check_points_consistency(
         Ok(())
     } else {
         Err(Invariant(errors_found.join("\n")))
+    }
+}
+
+/// Describe every `expected` key that is missing from `actual` or holds another value.
+///
+/// Extra keys are fine: an unconfirmed set payload operation may have been applied.
+fn payload_mismatches(actual: &HashMap<String, Value>, expected: Payload) -> Vec<String> {
+    let mut mismatches: Vec<String> = HashMap::<String, Value>::from(expected)
+        .into_iter()
+        .filter_map(|(key, expected)| match actual.get(&key) {
+            None => Some(format!("'{key}': missing, expected {expected}")),
+            Some(actual) if !same_value(actual, &expected) => {
+                Some(format!("'{key}': got {actual}, expected {expected}"))
+            }
+            Some(_) => None,
+        })
+        .collect();
+    mismatches.sort_unstable();
+    mismatches
+}
+
+/// Payload value equality, tolerating rounding noise on floats.
+///
+/// Qdrant stores payloads as JSON and parses them without `float_roundtrip`, so a float may come
+/// back a few ULPs away from what was sent.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (&a.kind, &b.kind) {
+        (Some(Kind::DoubleValue(a)), Some(Kind::DoubleValue(b))) => {
+            (a - b).abs() <= 1e-12 * a.abs().max(b.abs())
+        }
+        (Some(Kind::StructValue(a)), Some(Kind::StructValue(b))) => {
+            a.fields.len() == b.fields.len()
+                && a.fields
+                    .iter()
+                    .all(|(key, a)| b.fields.get(key).is_some_and(|b| same_value(a, b)))
+        }
+        (a, b) => a == b,
     }
 }
 
@@ -614,6 +652,44 @@ pub fn check_search_result(results: &QueryBatchResponse) -> Result<(), CrasherEr
 mod tests {
     use super::*;
     use qdrant_client::qdrant::{DenseVector, MultiDenseVector, SparseVector};
+
+    fn mandatory(point_id: u64) -> Payload {
+        let mut payload = Payload::new();
+        add_mandatory_payload(&mut payload, point_id);
+        payload
+    }
+
+    #[test]
+    fn mandatory_payload_is_deterministic() {
+        assert!(payload_mismatches(&mandatory(7).into(), mandatory(7)).is_empty());
+    }
+
+    #[test]
+    fn swapped_payload_is_detected() {
+        // every value depends on the id, except the bool
+        let mismatches = payload_mismatches(&mandatory(8).into(), mandatory(7));
+        assert_eq!(mismatches.len(), 7, "{mismatches:?}");
+    }
+
+    #[test]
+    fn missing_key_is_detected_and_extra_key_is_not() {
+        let mut expected = mandatory(7);
+        expected.insert(KEYWORD_PAYLOAD_KEY, "keyword_1");
+        let mismatches = payload_mismatches(&mandatory(7).into(), expected.clone());
+        assert_eq!(mismatches.len(), 1, "{mismatches:?}");
+        assert!(mismatches[0].contains("missing"), "{mismatches:?}");
+
+        assert!(payload_mismatches(&expected.into(), mandatory(7)).is_empty());
+    }
+
+    #[test]
+    fn float_rounding_noise_is_tolerated() {
+        let value = 73.123_456_789_f64;
+        assert!(same_value(&value.into(), &value.next_up().into()));
+        assert!(same_value(&0.0.into(), &0.0.into()));
+        assert!(!same_value(&value.into(), &(value + 1e-6).into()));
+        assert!(!same_value(&1.0.into(), &1.into()));
+    }
 
     fn output(vector: vector_output::Vector) -> VectorOutput {
         VectorOutput {
