@@ -181,6 +181,7 @@ pub async fn query_batch_points(
             timeout: None,
             shard_key_selector: None,
             lookup_from: None,
+            with_prefetch_scores: None,
         };
         requests.push(request);
     }
@@ -208,6 +209,7 @@ pub async fn query_batch_points(
                 timeout: None,
                 shard_key_selector: None,
                 lookup_from: None,
+                with_prefetch_scores: None,
             };
             requests.push(request);
         }
@@ -235,6 +237,7 @@ pub async fn query_batch_points(
                 timeout: None,
                 shard_key_selector: None,
                 lookup_from: None,
+                with_prefetch_scores: None,
             };
             requests.push(request);
         }
