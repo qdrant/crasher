@@ -44,7 +44,7 @@ pub struct Workload {
     crash_lock: Arc<tokio::sync::Mutex<()>>, // take lock to prevent crash
     rng_seed: u64,
     // Largest point id written and confirmed by Qdrant
-    // Confirmation means, that API responded with `Completed` status for upsert request
+    // Confirmation means that the API acknowledged the upsert request, i.e. it is in the WAL
     max_confirmed_point_id: Arc<AtomicI64>,
     // Payloads confirmed by Qdrant during the set payload phase, by point id
     confirmed_payloads: tokio::sync::Mutex<AHashMap<u64, Payload>>,
@@ -170,16 +170,19 @@ impl Workload {
                 None => 0,
                 Some(point_id) => point_id + 1,
             };
-            let checkable_points =
-                std::cmp::min(current_count as u64, confirmed_point_count) as usize;
-            if checkable_points != 0 {
+            let expected_count = expected_visible_count(
+                confirmed_point_count as usize,
+                current_count,
+                args.prevent_unindexed,
+            );
+            if expected_count != 0 {
                 log::info!(
                     "Run: previous data consistency check ({confirmed_point_count} / {current_count} points)"
                 );
                 self.check_data_consistency(
                     client,
                     http_client,
-                    checkable_points,
+                    expected_count,
                     args.only_sparse,
                     "post-crash-check",
                     args.http_port,
@@ -189,8 +192,9 @@ impl Workload {
 
             // Always delete all points before checking snapshots
             log::info!("Run: delete all existing points");
-            delete_points(client, &self.collection_name).await?;
+            // Forget the points first: the deletion may be applied even if the request fails
             self.reset_confirmed_state().await;
+            delete_points(client, &self.collection_name).await?;
 
             // Validate existing collection snapshots
             self.validate_snapshots(client, http_client, &args).await?;
@@ -232,7 +236,12 @@ impl Workload {
         .await?;
 
         // All written points should be confirmed here, as insert_points_batch waits for completion
-        let points_count = get_exact_points_count(client, &self.collection_name).await?;
+        let current_count = get_exact_points_count(client, &self.collection_name).await?;
+        let points_count = expected_visible_count(
+            self.points_count as usize,
+            current_count,
+            args.prevent_unindexed,
+        );
         log::info!("Run: post-point-insert data consistency check");
         self.check_data_consistency(
             client,
@@ -252,6 +261,36 @@ impl Workload {
         let finish = is_run_finished.clone();
         let snapshotting_handle = self.trigger_continuous_snapshotting(client, finish);
 
+        let result = self
+            .mutate_and_query(client, http_client, &args, points_count, rng)
+            .await;
+
+        // Stop ongoing snapshotting task, on errors as well
+        is_run_finished.store(true, Ordering::Relaxed);
+        if matches!(result, Err(Invariant(_) | Cancelled)) {
+            // The crasher is stopping, do not leave time for another crash
+            return result;
+        }
+        // Wait for it, a late snapshot would otherwise capture the partial data of the next run
+        let snapshotting_result = snapshotting_handle.await.unwrap_or_else(|join_error| {
+            Err(Invariant(format!("Snapshotting task failed: {join_error}")))
+        });
+        match (result, snapshotting_result) {
+            // Do not let a retryable error hide a violation
+            (Err(Client(_)), Err(violation @ Invariant(_))) => Err(violation),
+            (result, snapshotting_result) => result.and(snapshotting_result),
+        }
+    }
+
+    /// Part of the run happening while snapshots are being created
+    async fn mutate_and_query(
+        &self,
+        client: &Qdrant,
+        http_client: &reqwest::Client,
+        args: &Args,
+        points_count: usize,
+        rng: &mut impl Rng,
+    ) -> Result<(), CrasherError> {
         // Mutate vector schema while the workload is running. The ephemeral vector is left
         // un-backfilled; existing points keep their existing named vectors, and snapshots
         // taken during this window include the extended schema. A crash anywhere up to
@@ -328,14 +367,6 @@ impl Workload {
 
         log::info!("Run: delete ephemeral named vector '{EPHEMERAL_VECTOR_NAME}'");
         delete_ephemeral_named_vector(client, &self.collection_name, EPHEMERAL_VECTOR_NAME).await?;
-
-        // Stop ongoing snapshotting task
-        is_run_finished.store(true, Ordering::Relaxed);
-        match snapshotting_handle.await {
-            Ok(Ok(())) => (),
-            Err(_join_error) => (), // ignore JoinError
-            Ok(Err(snapshot_err)) => return Err(snapshot_err), // capture failed snapshot
-        }
 
         Ok(())
     }
@@ -486,7 +517,13 @@ impl Workload {
 
             let restored_count = get_exact_points_count(client, &self.collection_name).await?;
 
-            if restored_count == 0 {
+            // Snapshots are only created once all points are inserted
+            let expected_count = expected_visible_count(
+                self.points_count as usize,
+                restored_count,
+                args.prevent_unindexed,
+            );
+            if expected_count == 0 {
                 log::info!("Snapshot `{snapshot_name}` does not contain any points");
                 continue;
             }
@@ -497,7 +534,7 @@ impl Workload {
             self.check_data_consistency(
                 client,
                 http_client,
-                restored_count,
+                expected_count,
                 args.only_sparse,
                 &format!("snapshot-restore-check-{snapshot_name}"),
                 args.http_port,
@@ -511,6 +548,21 @@ impl Workload {
         log::info!("All snapshots validated and deleted!");
 
         Ok(())
+    }
+}
+
+/// Number of points that must be visible after `written` points were confirmed by Qdrant.
+///
+/// Confirmed operations are in the WAL, which is fully replayed before serving reads, so nothing may
+/// be missing. Trusting `visible` instead would hide the loss of the most recent points.
+///
+/// With `prevent_unindexed`, the end of the WAL is applied in the background after a restart and
+/// points stay hidden until they are indexed, so only the visible points can be checked.
+fn expected_visible_count(written: usize, visible: usize, prevent_unindexed: bool) -> usize {
+    if prevent_unindexed {
+        written.min(visible)
+    } else {
+        written
     }
 }
 
@@ -578,6 +630,15 @@ async fn cleanup_old_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_points_are_still_expected() {
+        assert_eq!(expected_visible_count(500, 480, false), 500);
+        assert_eq!(expected_visible_count(500, 0, false), 500);
+        // unconfirmed points may be visible
+        assert_eq!(expected_visible_count(500, 510, false), 500);
+        assert_eq!(expected_visible_count(500, 480, true), 480);
+    }
 
     #[test]
     fn report_collects_violations_and_returns_other_errors() {

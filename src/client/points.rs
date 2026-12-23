@@ -21,31 +21,20 @@ pub async fn get_exact_points_count(
     client: &Qdrant,
     collection_name: &str,
 ) -> Result<usize, CrasherError> {
-    let count = client
-        .count(CountPointsBuilder::new(collection_name).exact(true))
-        .await?
-        .result
-        .unwrap()
-        .count;
-    Ok(count as usize)
+    Ok(count_points(client, collection_name, None).await? as usize)
 }
 
-/// Count the points matching a filter exactly
+/// Count points exactly, optionally filtered
 pub async fn count_points(
     client: &Qdrant,
     collection_name: &str,
-    filter: Filter,
+    filter: impl Into<Option<Filter>>,
 ) -> Result<u64, CrasherError> {
-    let count = client
-        .count(
-            CountPointsBuilder::new(collection_name)
-                .filter(filter)
-                .exact(true),
-        )
-        .await?
-        .result
-        .unwrap()
-        .count;
+    let mut request = CountPointsBuilder::new(collection_name).exact(true);
+    if let Some(filter) = filter.into() {
+        request = request.filter(filter);
+    }
+    let count = client.count(request).await?.result.unwrap().count;
     Ok(count)
 }
 

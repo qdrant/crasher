@@ -96,8 +96,10 @@ pub async fn check_points_consistency(
                 "Vector {point_id:?} should be present in the response"
             ));
         }
-        // payload values, only numeric ids are ever inserted
-        if let Some(PointIdOptions::Num(id)) = point_id.point_id_options {
+        // payload values, phantom ids have no expected payload and are reported below
+        if let Some(PointIdOptions::Num(id)) = point_id.point_id_options
+            && id < max_id_exclusive
+        {
             let mut expected = confirmed_payloads.get(&id).cloned().unwrap_or_default();
             add_mandatory_payload(&mut expected, id);
             for mismatch in payload_mismatches(&point.payload, expected) {

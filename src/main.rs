@@ -72,11 +72,14 @@ async fn main() {
                         .wait_ready(&grpc_client, stopped.clone(), None)
                         .await
                     {
-                        log::error!("Failed to wait for qdrant to be ready: {err:?}");
                         // std::process::exit() bypasses Drop, so kill_on_drop never fires.
                         // Kill the qdrant child explicitly, otherwise it is orphaned and keeps
                         // holding the inherited stdout/stderr pipe open (hangs the CI runner).
                         let _ = process_manager.child_process.kill().await;
+                        if matches!(err, CrasherError::Cancelled) {
+                            return;
+                        }
+                        log::error!("Failed to wait for qdrant to be ready: {err}");
                         exit(1)
                     }
                     log::info!(
@@ -105,8 +108,13 @@ async fn main() {
                             .await;
                     });
 
-                    // get started a bit before chaos
-                    sleep(Duration::from_secs(10)).await;
+                    // get started a bit before chaos, unless the run is already over
+                    for _ in 0..100 {
+                        if workload_task.is_finished() || stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        sleep(Duration::from_millis(100)).await;
+                    }
 
                     // process manager task
                     let chaos_stopped = stopped.clone();
